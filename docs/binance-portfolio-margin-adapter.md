@@ -164,8 +164,10 @@ live Portfolio Margin DCA policies. An eligible cancellation pauses the original
 it queries PAPI. The worker can account for terminal fills, commissions and an identifiable
 protective market exit in the local ledger. It requires consistent account-wide positions,
 ordinary orders, reservations and native reduce-only stop coverage across repeated snapshots.
-Reconciliation sends no exchange orders. An ambiguous submission, a conflicting receipt or
-missing protection leaves trading stopped.
+If a verified containment exit flattened the affected trade, its previous reduce-only stop can
+remain active. After stable account and fill checks, the worker cancels that specific stop. It
+rechecks the terminal stop receipt, fills and full account before committing or resuming. An
+ambiguous submission, a conflicting receipt or missing protection leaves trading stopped.
 
 A successful check silently restores the previous running or paused state. The worker retries
 brief delays in exchange evidence, then sends one exception notification if the incident is

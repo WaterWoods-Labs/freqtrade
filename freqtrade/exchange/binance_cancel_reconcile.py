@@ -92,7 +92,7 @@ def _record(trade, order, execution: Execution):
     return order
 
 
-def _account_trade(session, venue, trade, receipts, reason):
+def _account_trade(session, venue, trade, receipts, reason, flat_stop=None):
     ledger_row = _custom(session, trade, "papi_fees")
     ledger = json.loads(ledger_row.cd_value) if ledger_row else {}
     require(isinstance(ledger, dict), "Stored commission records are invalid.")
@@ -137,7 +137,7 @@ def _account_trade(session, venue, trade, receipts, reason):
         require(trade.is_open, "Closed trade has remaining exposure.")
         trade.recalc_trade_from_orders()
         return False
-    if any(o.ft_is_open for o in trade.orders):
+    if any(o.ft_is_open and o is not flat_stop for o in trade.orders):
         # A separate unfilled entry can still be working on an empty trade.
         require(not filled, "Flat trade still has an active order.")
         return False
@@ -206,10 +206,11 @@ class Recovery:
         self.deleted_order = None
         self.releases = []
         self.retain = False
+        self.flat_stop = None
 
     def recover(self, snapshot):
         incident = self.incident
-        _positions, ordinary, stops = snapshot
+        positions, ordinary, stops = snapshot
         live_trades = list(self.session.scalars(select(Trade).where(Trade.is_open.is_(True))))
         if self.target is not None:
             target_trade = self.target.trade
@@ -229,11 +230,14 @@ class Recovery:
             )
             self.deleted_order = (incident.pair, str(incident.order_id))
         for trade in live_trades:
-            self.recover_trade(trade, ordinary, stops)
+            self.recover_trade(trade, positions, ordinary, stops)
         self.session.flush()
-        self.validate(snapshot)
+        if self.flat_stop is not None:
+            # Validate the entire prospective post-cancel account before removing protection.
+            stops = {key: row for key, row in stops.items() if key != self.flat_stop}
+        self.validate((positions, ordinary, stops))
 
-    def recover_trade(self, trade, ordinary, stops):
+    def recover_trade(self, trade, positions, ordinary, stops):
         incident = self.incident
         sym, size = self.venue.market(trade.pair)
         touched = {}
@@ -274,8 +278,10 @@ class Recovery:
         contained = (
             self.target is not None and self.target.trade is trade and bool(self.owned_children)
         )
+        flat_stop = None
         if contained:
             self.recover_containment(trade, touched)
+            flat_stop = self.contained_stop(trade, sym, size, positions, stops)
         if touched:
             deleted = _account_trade(
                 self.session,
@@ -283,12 +289,27 @@ class Recovery:
                 trade,
                 touched,
                 "papi_partial_entry_containment" if contained else None,
+                flat_stop,
+            )
+            require(
+                flat_stop is None or not trade.is_open,
+                "Containment receipts do not prove the position flat.",
             )
             if deleted and self.target is not None and self.target.trade is trade:
                 self.deleted_order = (trade.pair, self.target.order_id)
             if self.chan and not deleted and not trade.is_open:
                 # order_filled normally timestamps the strategy's per-pair exit cooldown.
                 self.exits[trade.pair] = trade.close_date_utc.replace(second=0, microsecond=0)
+
+    def contained_stop(self, trade, sym, size, positions, stops):
+        active = [o for o in trade.orders if o.ft_is_open]
+        if sym in positions or len(active) != 1 or active[0].ft_order_side != "stoploss":
+            return None
+        order = active[0]
+        key = (sym, order.order_id)
+        self.check_protection(trade, order, stops.get(key), size, number(order.amount))
+        self.flat_stop = key
+        return order
 
     def recover_containment(self, trade, touched):
         for cid, oid in self.owned_children.items():
@@ -331,22 +352,7 @@ class Recovery:
                     continue
                 key = (sym, o.order_id)
                 if o.ft_order_side == "stoploss":
-                    s = stops.get(key)
-                    require(
-                        s
-                        and s["algoStatus"] == "NEW"
-                        and s["orderType"] == "STOP_MARKET"
-                        and s["side"] == t.exit_side.upper()
-                        and boolean(s["reduceOnly"])
-                        and not boolean(s["closePosition"])
-                        and not boolean(s["priceProtect"])
-                        and self.working_type
-                        and s["workingType"] == self.working_type
-                        and s["positionSide"] == "BOTH"
-                        and number(s["quantity"]) * size == abs(signed) == number(o.amount)
-                        and number(s["triggerPrice"]) == number(o.stop_price),
-                        "Active exchange protection is missing or inconsistent.",
-                    )
+                    self.check_protection(t, o, stops.get(key), size, abs(signed))
                     protections.add(key)
                 else:
                     r = ordinary.get(key)
@@ -378,6 +384,36 @@ class Recovery:
             "Account has unmatched positions, orders or stop protection.",
         )
         self.reconcile_reservations(snapshot, trades)
+
+    def check_protection(self, trade, order, s, size, expected_amount):
+        require(
+            s
+            and s["algoStatus"] == "NEW"
+            and s["orderType"] == "STOP_MARKET"
+            and s["side"] == trade.exit_side.upper()
+            and boolean(s["reduceOnly"])
+            and not boolean(s["closePosition"])
+            and not boolean(s["priceProtect"])
+            and self.working_type
+            and s["workingType"] == self.working_type
+            and s["positionSide"] == "BOTH"
+            and expected_amount > 0
+            and number(s["quantity"]) * size == expected_amount == number(order.amount)
+            and number(s["triggerPrice"]) == number(order.stop_price),
+            "Active exchange protection is missing or inconsistent.",
+        )
+
+    def confirm_account(self, first):
+        for _ in range(1, self.exchange._portfolio_containment_stable_snapshots):
+            sleep(self.exchange._portfolio_order_recovery_delay)
+            if self.venue.snapshot() != first:
+                raise CancelReconcilePending("Exchange account snapshots have changed.")
+            self.venue.confirm_receipts()
+        if self.flat_stop is not None:
+            # A DELETE acknowledgement is not a fill or a terminal receipt. Roll back
+            # this preview and re-read the exact parent and any child on the next pass.
+            self.exchange._cancel_portfolio_algo_order(self.flat_stop[1])
+            raise CancelReconcilePending("Awaiting the contained trade's stop receipt.")
 
     def check_strategy_anchor(self, trade):
         """Resuming the installed Chan strategy requires its original, persisted fill context."""
@@ -505,7 +541,7 @@ class Recovery:
 
 
 def reconcile_cancel(bot, incident):
-    """The worker holds its trading/RPC exit lock; never invoke a trading method here."""
+    """The worker holds its trading/RPC exit lock throughout verification and cleanup."""
     exchange = bot.exchange
     try:
         with exchange._get_portfolio_create_lock():
@@ -520,11 +556,7 @@ def reconcile_cancel(bot, incident):
                 recovery = Recovery(bot, incident, session)
                 first = recovery.venue.snapshot()
                 recovery.recover(first)
-                for _ in range(1, exchange._portfolio_containment_stable_snapshots):
-                    sleep(exchange._portfolio_order_recovery_delay)
-                    if recovery.venue.snapshot() != first:
-                        raise CancelReconcilePending("Exchange account snapshots have changed.")
-                    recovery.venue.confirm_receipts()
+                recovery.confirm_account(first)
                 if recovery.marker is None:
                     session.add(
                         _KeyValueStoreModel(
