@@ -501,3 +501,79 @@ def test_open_dca_and_persisted_chan_stop_context(incident_case):
     assert Trade.get_open_trades() == [trade]
     assert trade.orders[-1].ft_is_open and trade.orders[-1].order_id == "201"
     assert PAIR in bot.strategy.last_exit and SECOND not in bot.strategy.last_exit
+
+
+@pytest.mark.parametrize("defect", [None, "wrong_side", "unmatched_stop", "moving_account"])
+def test_contained_add_retires_only_its_proven_flat_stop(incident_case, defect):
+    bot, incident, api, tid, _ = incident_case
+    trade = Trade.session.get(Trade, tid)
+    # Two contracts were protected before the partly filled add and five were contained.
+    prior = Order.parse_from_ccxt_object(
+        {
+            **trade.orders[0].to_ccxt_object(),
+            "id": "90",
+            "amount": 2,
+            "filled": 2,
+            "remaining": 0,
+            "status": "closed",
+            "average": 10,
+            "lastTradeTimestamp": STAMP,
+        },
+        PAIR,
+        trade.entry_side,
+    )
+    trade.orders.append(prior)
+    api.record(PAIR, "90", "prior-ltc", "SELL", 2, 2, 10)
+    api.record(PAIR, "101", "close", "BUY", 5, 5, 11, True, kind="MARKET")
+    parent = {
+        **api.stop_history["300"],
+        "algoId": "302",
+        "symbol": "LTCUSDT",
+        "algoStatus": "NEW",
+        "actualOrderId": "",
+        "actualQty": "0",
+    }
+    stop = Order.parse_from_ccxt_object(
+        {
+            "id": "302",
+            "symbol": PAIR,
+            "type": "stoploss",
+            "status": "open",
+            "side": "buy",
+            "price": 11.0,
+            "stopPrice": 11.0,
+            "amount": 2.0,
+            "filled": 0.0,
+            "timestamp": STAMP,
+        },
+        PAIR,
+        "stoploss",
+    )
+    trade.orders.append(stop)
+    api.stops["302"] = parent
+    Trade.commit()
+    if defect == "wrong_side":
+        parent["side"] = "SELL"
+    if defect == "unmatched_stop":
+        api.stops["303"] = {**parent, "algoId": "303"}
+    api.drift = defect == "moving_account"
+
+    def cancel(oid):
+        assert oid == "302"
+        api.stop_history[oid] = {**api.stops.pop(oid), "algoStatus": "CANCELED"}
+
+    bot.exchange._cancel_portfolio_algo_order = Mock(side_effect=cancel)
+    with pytest.raises((CancelReconcilePending, CancelReconcileConflict)):
+        reconcile_cancel(bot, incident)
+    assert Trade.session.get(Trade, tid).is_open
+    bot.exchange.clear_reconciled_cancel.assert_not_called()
+    if defect:
+        bot.exchange._cancel_portfolio_algo_order.assert_not_called()
+        return
+    bot.exchange._cancel_portfolio_algo_order.assert_called_once_with("302")
+    reconcile_cancel(bot, incident)
+    trade = Trade.session.get(Trade, tid)
+    assert not trade.is_open and trade.exit_reason == "papi_partial_entry_containment"
+    assert not any(o.ft_is_open for o in trade.orders)
+    assert trade.amount == 5 and trade.close_rate == 11
+    bot.exchange._cancel_portfolio_algo_order.assert_called_once_with("302")
