@@ -967,9 +967,10 @@ class LocalTrade:
             amount_tr = amount_to_contract_precision(
                 self.amount, self.amount_precision, self.precision_mode, self.contract_size
             )
-            if isclose(order.safe_amount_after_fee, amount_tr, abs_tol=MATH_CLOSE_PREC) or (
-                not recalculating and order.safe_amount_after_fee > amount_tr
-            ):
+            closes_position = isclose(
+                order.safe_amount_after_fee, amount_tr, abs_tol=MATH_CLOSE_PREC
+            ) or (not recalculating and order.safe_amount_after_fee > amount_tr)
+            if closes_position and not self._has_remaining_umx_contracts():
                 # When recalculating a trade, only coming out to 0 can force a close
                 self.close(order.safe_price)
             else:
@@ -1277,6 +1278,34 @@ class LocalTrade:
         adj = 1.0 + (deleveraged_roi / s)
         return (adj * open_value - beta) / alpha
 
+    def _umx_contract_size(self) -> float | None:
+        if self.exchange == "umx" and self.trading_mode == TradingMode.FUTURES:
+            return self.contract_size
+        return None
+
+    def _filled_amount_after_fee(self, order: Order) -> FtPrecise:
+        if size := self._umx_contract_size():
+            # Older UMX orders stored whole contracts times contract size using float math.
+            # Only undo that exact product, before applying any fee charged in base currency.
+            filled = order.safe_filled
+            contracts = round(filled / size)
+            if contracts * size == filled:
+                return FtPrecise(contracts) * FtPrecise(size) - FtPrecise(order.safe_fee_base)
+        return FtPrecise(order.safe_amount_after_fee)
+
+    def _has_remaining_umx_contracts(self) -> bool:
+        # A persisted trade.amount may already have lost a contract on an older version.
+        if not (size := self._umx_contract_size()):
+            return False
+        balance = FtPrecise(0)
+        for order in self.select_filled_orders():
+            amount = self._filled_amount_after_fee(order)
+            if order.ft_order_side == self.entry_side:
+                balance += amount
+            else:
+                balance -= amount
+        return balance >= FtPrecise(size)
+
     def recalc_trade_from_orders(self, *, is_closing: bool = False):
         filled_orders = [o for o in self.orders if not o.ft_is_open and o.filled]
         if filled_orders and all(
@@ -1307,7 +1336,7 @@ class LocalTrade:
                 continue
             current_funding_fee += o.funding_fee or 0.0
             total_funding_fees += o.funding_fee or 0.0
-            tmp_amount = FtPrecise(o.safe_amount_after_fee)
+            tmp_amount = self._filled_amount_after_fee(o)
             tmp_price = FtPrecise(o.safe_price)
 
             is_exit = o.ft_order_side != self.entry_side
@@ -1324,7 +1353,7 @@ class LocalTrade:
                 # Intermediate funding fees for profit calculation
                 self.funding_fees = current_funding_fee
                 exit_rate = o.safe_price
-                exit_amount = o.safe_amount_after_fee
+                exit_amount = float(tmp_amount)
                 prof = self.calculate_profit(exit_rate, exit_amount, float(avg_price))
                 close_profit_abs += prof.profit_abs
                 if total_stake > 0:
@@ -1412,7 +1441,7 @@ class LocalTrade:
                 continue
             current_funding_fee += order.funding_fee or 0.0
             total_funding_fees += order.funding_fee or 0.0
-            amount = FtPrecise(order.safe_amount_after_fee)
+            amount = self._filled_amount_after_fee(order)
             price = FtPrecise(order.safe_price)
             is_exit = order.ft_order_side != self.entry_side
             amount_before_order = current_amount

@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from types import FunctionType
 
 import pytest
+from ccxt import DECIMAL_PLACES
 from sqlalchemy import select
 
 from freqtrade.constants import CUSTOM_TAG_MAX_LENGTH, DATETIME_PRINT_FORMAT
@@ -2675,6 +2676,58 @@ def test_recalc_trade_from_orders_uses_signed_order_fees_for_partial_exit():
 
 
 @pytest.mark.usefixtures("init_persistence")
+@pytest.mark.parametrize("with_order_fees", [False, True])
+@pytest.mark.usefixtures("init_persistence")
+def test_umx_legacy_partial_fills_leave_one_contract_open(with_order_fees):
+    trade = Trade(
+        pair="NATGAS/USDT:USDT",
+        exchange="umx",
+        trading_mode=futures,
+        stake_currency="USDT",
+        open_date=dt_now(),
+        open_rate=3.657,
+        stake_amount=399.7101,
+        fee_open=0.0,
+        fee_close=0.0,
+        leverage=1,
+        amount=0.0,
+        is_open=True,
+        contract_size=0.1,
+        amount_precision=0,
+        precision_mode=DECIMAL_PLACES,
+    )
+    # The old adapter stored fills as the binary product of contracts and contract size.
+    for side, contracts, expected in [
+        ("buy", 1093, 109.3),
+        ("stoploss", 863, 23.0),
+        ("sell", 111, 11.9),
+        ("sell", 118, 0.1),
+        ("sell", 1, 0.0),
+    ]:
+        if contracts == 118:
+            # An upgrade may also reload an already truncated trade.amount.
+            trade.amount = 11.8
+        order = Order(
+            ft_pair=trade.pair,
+            ft_order_side=side,
+            order_id=str(contracts),
+            order_type="market",
+            ft_is_open=False,
+            status="closed",
+            average=3.55,
+            filled=contracts * trade.contract_size,
+            ft_fee_cost=0.0 if with_order_fees else None,
+            ft_fee_currency="USDT" if with_order_fees else None,
+            order_date=trade.open_date,
+            order_filled_date=trade.open_date,
+        )
+        trade.orders.append(order)
+        trade.update_trade(order)
+        assert trade.is_open == (expected > 0)
+        if trade.is_open:
+            assert trade.amount == expected
+
+
 def test_recalc_trade_from_orders_kucoin():
     # Taken from https://github.com/freqtrade/freqtrade/issues/9346
     o1_amount = 11511963.8634448908

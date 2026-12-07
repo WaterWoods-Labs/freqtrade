@@ -721,18 +721,22 @@ class Exchange(LoggingMixin):
     def _trades_contracts_to_amount(self, trades: list) -> list:
         if len(trades) > 0 and "symbol" in trades[0]:
             contract_size = self.get_contract_size(trades[0]["symbol"])
+            if contract_size is None:
+                raise ExchangeError(f"Unknown contract size for {trades[0]['symbol']}")
             if contract_size != 1:
                 for trade in trades:
-                    trade["amount"] = trade["amount"] * contract_size
+                    trade["amount"] = contracts_to_amount(trade["amount"], contract_size)
         return trades
 
     def _order_contracts_to_amount(self, order: CcxtOrder) -> CcxtOrder:
         if "symbol" in order and order["symbol"] is not None:
             contract_size = self.get_contract_size(order["symbol"])
+            if contract_size is None:
+                raise ExchangeError(f"Unknown contract size for {order['symbol']}")
             if contract_size != 1:
                 for prop in self._ft_has.get("order_props_in_contracts", []):
                     if prop in order and order[prop] is not None:
-                        order[prop] = order[prop] * contract_size
+                        order[prop] = contracts_to_amount(order[prop], contract_size)
         return order
 
     def _amount_to_contracts(self, pair: str, amount: float) -> float:
