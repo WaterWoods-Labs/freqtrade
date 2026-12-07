@@ -1537,6 +1537,25 @@ def test_umx_position_contract_conversion_avoids_float_truncation(
     assert exchange._contracts_to_amount(symbol, position["contracts"]) == abs(float(position_qty))
 
 
+def test_umx_partial_fill_in_decimal_contracts(default_conf, mocker, monkeypatch):
+    monkeypatch.setenv("FREQTRADE__EXCHANGE__KEY", "env-key")
+    monkeypatch.setenv("FREQTRADE__EXCHANGE__SECRET", "env-secret")
+    _patch_umx_futures_request(mocker)
+    exchange = ExchangeResolver.load_exchange(_umx_futures_config(default_conf, dry_run=False))
+    pair = "BTC/USDT:USDT"
+    exchange.markets[pair]["contractSize"] = 0.1
+    exchange._api.markets[pair]["contractSize"] = 0.1
+
+    order = exchange._api._parse_order(
+        {"symbol": "BTC-USDT-PERP", "qty": "23.0", "totalFillQty": "11.1"}
+    )
+    order = exchange._order_contracts_to_amount(order)
+    assert (order["amount"], order["filled"], order["remaining"]) == (23.0, 11.1, 11.9)
+    fill = exchange._api._parse_trade({"symbol": "BTC-USDT-PERP", "fillQty": "11.1"})
+    fills = exchange._trades_contracts_to_amount([fill])
+    assert fills[0]["amount"] == 11.1
+
+
 def test_umx_rejects_non_one_x_leverage_without_mutation(default_conf, mocker, monkeypatch):
     monkeypatch.setenv("FREQTRADE__EXCHANGE__KEY", "env-key")
     monkeypatch.setenv("FREQTRADE__EXCHANGE__SECRET", "env-secret")

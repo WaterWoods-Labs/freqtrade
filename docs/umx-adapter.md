@@ -30,6 +30,12 @@ canceled, match the stop's requested quantity and direction, and report the same
 fill as the history. Freqtrade records that fill and recreates protection for the remaining
 position. Missing, ambiguous, or inconsistent execution evidence remains an error.
 
+Perpetual order and fill quantities are converted from contracts using decimal arithmetic.
+When an open trade is recalculated, whole-contract fills recorded by older versions are
+also recognized. A one-contract remainder stays open until the final fill. For an already
+closed database trade with a residual exchange position, verify current positions, orders,
+and fills before reconciling the account. The position check still blocks trading on a mismatch.
+
 ## Supported integration
 
 | Capability | Adapter behavior |
